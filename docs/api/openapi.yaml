@@ -1,0 +1,499 @@
+openapi: 3.0.3
+info:
+  title: km-wiki API
+  version: 0.1.0
+  description: Cloud Wiki application API - single-tenant, file-based, LLM-optional
+
+servers:
+  - url: http://localhost:3000
+
+paths:
+  /health:
+    get:
+      summary: Health check
+      responses:
+        '200':
+          description: Service healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+        '503':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/app:
+    get:
+      summary: Application info
+      responses:
+        '200':
+          description: Application metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DataEnvelope'
+
+  /api/v1/config/llm:
+    get:
+      summary: Get LLM config (masked)
+      responses:
+        '200':
+          description: Masked LLM configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DataEnvelope'
+    put:
+      summary: Update LLM config
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LLMConfigInput'
+      responses:
+        '200':
+          description: Updated config (masked)
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/config/llm/test:
+    post:
+      summary: Test LLM connectivity
+      responses:
+        '200':
+          description: Connection successful
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '502':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/sources:
+    get:
+      summary: List sources
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: Source list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListEnvelope'
+    post:
+      summary: Upload source
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '201':
+          description: Source created
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/sources/{id}:
+    get:
+      summary: Get source by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Source details
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+    delete:
+      summary: Delete source
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Deleted
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/sources/{id}/ingest:
+    post:
+      summary: Trigger ingest for source
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '202':
+          description: Ingest job created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      jobId:
+                        type: string
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/jobs:
+    get:
+      summary: List jobs
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [queued, running, succeeded, failed]
+      responses:
+        '200':
+          description: Job list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListEnvelope'
+
+  /api/v1/jobs/{id}:
+    get:
+      summary: Get job by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Job details
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/pages:
+    get:
+      summary: List wiki pages
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Sort'
+      responses:
+        '200':
+          description: Page list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListEnvelope'
+    post:
+      summary: Create page
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePageInput'
+      responses:
+        '201':
+          description: Page created
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/pages/{slug}:
+    get:
+      summary: Get page by slug
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Page details with content
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+    put:
+      summary: Update page
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePageInput'
+      responses:
+        '200':
+          description: Updated page
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+    delete:
+      summary: Delete page
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Deleted
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/wiki/special/{name}:
+    get:
+      summary: Get special wiki doc
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [index, overview, log]
+      responses:
+        '200':
+          description: Special document
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+    put:
+      summary: Update special wiki doc
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [index, overview]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateSpecialDocInput'
+      responses:
+        '200':
+          description: Updated document
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/search:
+    get:
+      summary: Search wiki pages
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Search results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListEnvelope'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/graph:
+    get:
+      summary: Get wiki page graph
+      responses:
+        '200':
+          description: Graph nodes and edges
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DataEnvelope'
+
+  /api/v1/chat:
+    post:
+      summary: Chat with wiki
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatInput'
+      responses:
+        '200':
+          description: Chat response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DataEnvelope'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+
+components:
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        default: 20
+        maximum: 100
+    Cursor:
+      name: cursor
+      in: query
+      schema:
+        type: string
+    Sort:
+      name: sort
+      in: query
+      schema:
+        type: string
+
+  schemas:
+    DataEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+
+    ListEnvelope:
+      type: object
+      properties:
+        data:
+          type: array
+          items: {}
+        meta:
+          type: object
+          properties:
+            count:
+              type: integer
+            nextCursor:
+              type: string
+              nullable: true
+
+    ErrorDetail:
+      type: object
+      properties:
+        code:
+          type: string
+          enum:
+            - KM_VALIDATION_FAILED
+            - KM_NOT_FOUND
+            - KM_CONFLICT
+            - KM_WIKI_BUSY
+            - KM_STORAGE_ERROR
+            - KM_LLM_NOT_CONFIGURED
+            - KM_LLM_REQUEST_FAILED
+            - KM_JOB_FAILED
+            - KM_JOB_INTERRUPTED
+            - KM_INTERNAL_ERROR
+        message:
+          type: string
+        details:
+          type: object
+
+    LLMConfigInput:
+      type: object
+      properties:
+        provider:
+          type: string
+          enum: [openai-compatible]
+        baseUrl:
+          type: string
+        model:
+          type: string
+        apiKey:
+          type: string
+        clearApiKey:
+          type: boolean
+
+    CreatePageInput:
+      type: object
+      required: [slug, title]
+      properties:
+        slug:
+          type: string
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+        title:
+          type: string
+        type:
+          type: string
+        content:
+          type: string
+        sources:
+          type: array
+          items:
+            type: string
+
+    UpdatePageInput:
+      type: object
+      required: [content, revision]
+      properties:
+        content:
+          type: string
+        revision:
+          type: integer
+
+    UpdateSpecialDocInput:
+      type: object
+      required: [content, revision]
+      properties:
+        content:
+          type: string
+        revision:
+          type: integer
+
+    ChatInput:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+        conversationId:
+          type: string
+        maxPages:
+          type: integer
+          default: 6
+          maximum: 10
+
+  responses:
+    ErrorResponse:
+      description: Error
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                $ref: '#/components/schemas/ErrorDetail'
