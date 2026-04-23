@@ -1,101 +1,125 @@
-# km-wiki MVP Design
+# km-wiki MVP 设计
 
-Date: 2026-04-23
-Status: Approved for implementation planning
-Repository: `apps/km-wiki`
+日期：2026-04-23  
+状态：经多 agent 评审后收束版  
+仓库：`apps/km-wiki`
 
-## Goal
+## 目标
 
-Build `km-wiki` as a minimal runnable, API-first, single-tenant web application.
+将 `km-wiki` 构建为一个最小可运行、API 优先、单租户的 Web 单体应用。
 
-The first version must prove the core loop:
+第一版必须打通如下闭环：
 
-1. Configure an LLM API key.
-2. Upload source documents.
-3. Ingest sources into a persistent Markdown wiki.
-4. Browse, search, edit, and query the wiki through stable HTTP APIs.
+1. 配置 LLM API Key。
+2. 上传原始资料。
+3. 将资料摄入为持久化 Markdown Wiki。
+4. 通过稳定 HTTP API 浏览、编辑、搜索和对话。
+5. 以云平台容器方式运行，并满足重启恢复与持久化要求。
 
-The app is controlled from the web, but the backend contract is the product boundary. Future web, mobile, or automation clients should call the same `/api/v1` APIs.
+这里的“Web 控制”不是把前端做重，而是把后端契约做强。未来 Web、移动端、自动化客户端都应复用同一套 `/api/v1` 接口。
 
-## Reference Idea
+## 参考理念
 
-`resources/llm_wiki` provides the product philosophy, not an implementation to copy.
+`resources/llm_wiki` 提供的是产品思想，不是实现模板。
 
-The ideas to keep:
+本项目保留的核心思想：
 
-- Raw sources are immutable evidence.
-- The generated wiki is a persistent, compounding knowledge artifact.
-- `index.md` helps humans and LLMs navigate the wiki.
-- `log.md` records how the wiki evolved.
-- Chat should answer from the wiki first, not repeatedly rediscover knowledge only from raw files.
+- 原始资料是不可变证据层。
+- Wiki 是持续积累、持续维护的知识层。
+- `index.md` 是导航层，帮助人类和 LLM 找到相关页面。
+- `overview.md` 是高层综合层，用来描述整套知识库当前覆盖范围。
+- `log.md` 是演化层，记录每次 ingest 和关键维护动作。
+- 对话优先基于 Wiki 回答，而不是每次只从原始资料重新拼接答案。
 
-The ideas to avoid in the MVP:
+本项目刻意不照搬的内容：
 
-- Tauri/local filesystem coupling.
-- Large frontend state architecture.
-- Embeddings, external search, graph communities, review workflows, and batch queues.
-- Complex multi-provider UI behavior before the backend API is stable.
+- Tauri 或本地桌面文件系统耦合。
+- 复杂前端 store 架构。
+- Embedding、外部搜索、复杂图谱分析、review queue、批处理队列。
+- 过早引入数据库、消息队列、对象存储。
 
-## Scope
+## 范围
 
-In scope:
+本期包含：
 
-- Go HTTP server.
-- Static web hosting from the same binary/container.
-- Single-tenant file storage under `DATA_DIR`.
-- LLM configuration API with API key input and masked reads.
-- Source upload and source listing.
-- Ingest job creation and status tracking.
-- Markdown wiki page listing, reading, editing, deleting.
-- Simple wiki search.
-- Simple graph extraction from wikilinks.
-- Chat API that uses wiki content as context.
-- Fallback behavior when no LLM is configured.
+- Go HTTP 服务。
+- 同一进程托管静态 Web 资源。
+- 基于 `DATA_DIR` 的单租户文件持久化。
+- LLM 配置 API，支持 Key 输入、脱敏读取、连通性测试。
+- 资料上传、列表、读取和受限删除。
+- Ingest 任务创建、轮询和重启恢复。
+- Wiki 普通页面 CRUD。
+- 特殊文档 `index.md`、`overview.md`、`log.md` 的 API 可见性。
+- 简单搜索。
+- 基于 wikilink 的简单图谱接口。
+- Wiki-first chat API。
+- 无 LLM 时的可用降级路径。
+- OpenAPI 文档产物。
 
-Out of scope:
+本期不包含：
 
-- User login, registration, sessions, RBAC, teams, and tenant isolation.
-- Platform instance lifecycle.
-- Frontend implementation beyond documenting required pages and flows.
-- Vector database, PostgreSQL, SQLite, Redis, message queues, or object storage.
-- Collaborative editing.
-- Real-time websocket streaming.
-- Billing, rate limits, and audit logs.
+- 用户登录、注册、Session、RBAC、多租户隔离。
+- 平台实例生命周期管理。
+- 实时 WebSocket 流式传输。
+- 向量检索、RAG 基础设施、外部检索代理。
+- 协同编辑。
+- 计费、限流、审计日志。
 
-Authentication is delegated to the platform. `km-wiki` only stores the application-level LLM API key.
+认证委托给平台。`km-wiki` 仅管理应用级 LLM Key，不承担用户认证逻辑。
 
-## Architecture
+## 云平台运行前提
 
-`km-wiki` is a single container:
+`km-wiki` 的运行背景不是本地工具，而是云平台中的单容器应用。设计必须显式满足以下前提：
+
+- 单实例对应单租户数据目录。
+- `/data` 必须挂载到平台提供的持久化卷。
+- 容器使用非 root 运行时，平台必须保证 `/data` 对该 UID/GID 可写。
+- 平台部署模板需要提供合适的 `securityContext`，例如 `runAsUser`、`runAsGroup`、`fsGroup`，或者等价的初始化授权策略。
+- 服务只有在 `DATA_DIR` 初始化成功后才能宣告就绪。
+- 容器重启后，`sources/pages/jobs` 数据必须可恢复。
+- 启动时必须扫描未完成 job，并将其标记为中断失败。
+
+这些前提是应用契约的一部分，即使部署模板位于平台仓库，也必须在 `km-wiki` 文档中写清楚。
+
+## 架构
+
+整体形态：
 
 ```text
-client -> Go HTTP API -> file storage under DATA_DIR
+client -> Go HTTP API -> DATA_DIR 文件存储
                  |
-                 -> optional LLM provider
+                 -> 可选 LLM Provider
 ```
 
-Backend modules:
+后端模块建议：
 
 ```text
-cmd/main.go              server bootstrap
-internal/httpapi         routing, JSON envelopes, middleware
-internal/config          LLM config read/write/test
-internal/storage         safe path handling, atomic file writes, JSON helpers
-internal/sources         source upload, metadata, deletion
-internal/jobs            persisted job state
-internal/ingest          source-to-wiki pipeline
-internal/wiki            page CRUD, index/log helpers
-internal/search          simple text search over wiki pages
-internal/graph           wikilink graph extraction
-internal/chat            wiki-grounded Q&A
-internal/llm             provider-neutral LLM interface
+cmd/main.go               启动入口、环境变量、优雅退出
+internal/httpapi          路由、JSON envelope、错误处理、日志
+internal/storage          安全路径、原子写、写锁、临时目录提交
+internal/config           LLM 配置读写与测试
+internal/sources          原始资料上传、列表、删除规则
+internal/jobs             任务状态持久化与启动恢复
+internal/wiki             页面与特殊文档读写、revision 校验
+internal/ingest           fallback ingest + LLM ingest patch
+internal/search           文本搜索
+internal/graph            wikilink 图谱提取
+internal/chat             Wiki-first 对话
+internal/llm              OpenAI-compatible 抽象客户端
+docs/api                  OpenAPI 契约文件
 ```
 
-The API layer must not expose filesystem paths directly. It returns IDs, slugs, timestamps, and API resource URLs.
+架构原则：
 
-## Storage Layout
+- 后端不暴露真实文件路径。
+- 所有写操作都通过统一服务层，不能让 handler 直接写盘。
+- 普通页面写入、特殊文档写入、ingest patch 应用共用一个全局 wiki mutation lock。
+- 手工编辑和 ingest 都必须走 revision 或锁约束，避免双端覆盖。
+- LLM 只提出结构化 patch；最终 frontmatter、写盘和校验由服务端负责。
 
-Default `DATA_DIR` is `/data`.
+## 存储布局
+
+默认 `DATA_DIR=/data`。
 
 ```text
 /data/
@@ -116,25 +140,28 @@ Default `DATA_DIR` is `/data`.
     {job_id}.json
 ```
 
-All writes should be atomic: write to a temporary file, then rename.
+存储规则：
 
-IDs:
+- 所有写入必须原子化：先写临时文件，再 rename。
+- 多文件提交必须先完成全量校验，再在临时目录构造最终产物，最后在锁内一次提交。
+- `slug` 只允许小写字母、数字和连字符。
+- 禁止绝对路径、`..`、反斜杠、隐藏遍历。
+- 上传文件名仅作为元数据，不参与最终存储路径。
 
-- `source_id`: generated stable ID, for example `src_20260423_153000_ab12`.
-- `job_id`: generated stable ID, for example `job_20260423_153001_cd34`.
-- `slug`: lowercase kebab-case page identifier.
+## 核心标识
 
-Path safety rules:
+- `source_id`：如 `src_20260423_153000_ab12`
+- `job_id`：如 `job_20260423_153001_cd34`
+- `slug`：如 `renewable-energy`
+- `revision`：页面或特殊文档的并发控制版本号，可使用递增整数或内容哈希
 
-- Reject `..`, absolute paths, backslashes, empty path segments, and hidden path traversal.
-- Slugs may contain only lowercase letters, numbers, and hyphens.
-- Uploaded file names are metadata only; storage path is based on `source_id`.
+## 数据契约
 
-## Data Contracts
+### LLM 配置
 
-### LLM Config
+第一版只支持 OpenAI-compatible 契约。
 
-The first backend implementation should support an OpenAI-compatible chat API shape because it works for OpenAI and many gateway providers.
+写入请求：
 
 ```json
 {
@@ -145,7 +172,7 @@ The first backend implementation should support an OpenAI-compatible chat API sh
 }
 ```
 
-`GET /config/llm` must mask secrets:
+读取响应必须脱敏：
 
 ```json
 {
@@ -159,7 +186,7 @@ The first backend implementation should support an OpenAI-compatible chat API sh
 }
 ```
 
-### Source
+### 资料（Source）
 
 ```json
 {
@@ -175,30 +202,57 @@ The first backend implementation should support an OpenAI-compatible chat API sh
 }
 ```
 
-### Job
+删除语义：
+
+- 未 ingest、未被页面引用的 source 可以删除。
+- 已 ingest 或已被任意页面引用的 source，`DELETE` 返回 `409 KM_CONFLICT`。
+- MVP 不自动级联删除 Wiki 页面。
+
+### 任务（Job）
+
+Job 必须是强类型对象，不能只暴露模糊 `outputs`。
 
 ```json
 {
   "id": "job_20260423_153001_cd34",
   "type": "ingest",
-  "status": "queued",
+  "status": "running",
   "sourceId": "src_20260423_153000_ab12",
   "createdAt": "2026-04-23T15:30:01+08:00",
-  "startedAt": null,
+  "updatedAt": "2026-04-23T15:30:10+08:00",
+  "startedAt": "2026-04-23T15:30:02+08:00",
   "finishedAt": null,
-  "error": null,
-  "outputs": []
+  "warnings": [],
+  "result": {
+    "pages": [
+      { "slug": "example", "title": "Example", "op": "upsert" }
+    ],
+    "specialDocs": ["index", "overview", "log"]
+  },
+  "error": null
 }
 ```
 
-Allowed job statuses:
+错误对象：
+
+```json
+{
+  "code": "KM_JOB_INTERRUPTED",
+  "message": "Job interrupted by process restart",
+  "details": {
+    "phase": "apply-patch"
+  }
+}
+```
+
+状态集合：
 
 - `queued`
 - `running`
 - `succeeded`
 - `failed`
 
-### Page
+### 页面（Page）
 
 ```json
 {
@@ -207,31 +261,79 @@ Allowed job statuses:
   "type": "source",
   "summary": "One-line summary",
   "updatedAt": "2026-04-23T15:31:00+08:00",
+  "revision": 3,
   "sources": ["src_20260423_153000_ab12"],
   "links": ["related-topic"]
 }
 ```
 
-Page Markdown should include YAML frontmatter:
+页面保存必须带 revision：
 
-```yaml
----
-type: source
-title: Example
-created: 2026-04-23
-updated: 2026-04-23
-sources:
-  - src_20260423_153000_ab12
-tags: []
-related: []
----
+```json
+{
+  "content": "# Example\n\nBody",
+  "revision": 3
+}
 ```
 
-## API Standards
+如果服务端 revision 不匹配，返回 `409 KM_CONFLICT`。
 
-All application APIs use `/api/v1`.
+### 特殊文档（Special Wiki Doc）
 
-Success envelope:
+用于直接查看和管理 `index.md`、`overview.md`、`log.md`。
+
+```json
+{
+  "name": "index",
+  "title": "Wiki Index",
+  "updatedAt": "2026-04-23T15:31:00+08:00",
+  "revision": 5,
+  "readonly": false,
+  "content": "# Wiki Index\n\n..."
+}
+```
+
+规则：
+
+- `index`：可读，可人工编辑。
+- `overview`：可读，可人工编辑。
+- `log`：可读，默认只追加、只读。
+
+### WikiPatch
+
+LLM 不直接生成“带 frontmatter 的最终文件”，而是生成服务端可校验的结构化 patch。
+
+```json
+{
+  "pages": [
+    {
+      "op": "upsert",
+      "slug": "example",
+      "title": "Example",
+      "type": "source",
+      "bodyMarkdown": "# Example\n\n...",
+      "sources": ["src_20260423_153000_ab12"],
+      "related": []
+    }
+  ],
+  "indexMarkdown": "# Wiki Index\n\n...",
+  "overviewMarkdown": "# Wiki Overview\n\n...",
+  "logEntryMarkdown": "## [2026-04-23] ingest | Example\n\n..."
+}
+```
+
+规则：
+
+- `op` 第一版只允许 `upsert`。
+- `bodyMarkdown` 只包含正文，不包含 frontmatter。
+- frontmatter 始终由服务端根据结构化字段生成。
+- patch 必须在服务端完成 slug、sources、type、空内容、冲突、目标文件集合的校验。
+
+## API 规范
+
+所有业务接口都位于 `/api/v1`。
+
+成功 envelope：
 
 ```json
 {
@@ -239,18 +341,19 @@ Success envelope:
 }
 ```
 
-List envelope:
+列表 envelope：
 
 ```json
 {
   "data": [],
   "meta": {
-    "count": 0
+    "count": 0,
+    "nextCursor": null
   }
 }
 ```
 
-Error envelope:
+错误 envelope：
 
 ```json
 {
@@ -262,46 +365,58 @@ Error envelope:
 }
 ```
 
-Error code families:
+### 列表查询约定
+
+所有列表接口统一支持：
+
+- `limit`
+- `cursor`
+- `sort`
+
+其中：
+
+- 默认 `limit=20`
+- 最大 `limit=100`
+- `meta.nextCursor` 为空表示到尾部
+
+MVP 可以先用简单游标实现，但契约必须先定下来。
+
+### 错误码族
 
 - `KM_VALIDATION_FAILED`
 - `KM_NOT_FOUND`
 - `KM_CONFLICT`
+- `KM_WIKI_BUSY`
 - `KM_STORAGE_ERROR`
 - `KM_LLM_NOT_CONFIGURED`
 - `KM_LLM_REQUEST_FAILED`
 - `KM_JOB_FAILED`
+- `KM_JOB_INTERRUPTED`
 - `KM_INTERNAL_ERROR`
 
-## API Surface
+### 并发与写入约定
 
-### App
+- 对同一 source，如果已有 `queued|running` ingest job，再次触发 ingest 返回 `409 KM_CONFLICT`。
+- Wiki 相关写入共用全局 mutation lock。
+- 普通页面和特殊文档的人工保存必须带 revision。
+- Ingest patch 应用必须“先校验、后 staging、再锁内提交”。
+
+## API 接口
+
+### 应用
 
 ```text
 GET /health
 GET /api/v1/app
 ```
 
-`GET /api/v1/app` returns build/runtime capabilities:
+`/health` 只有在核心依赖可用时返回 200，至少包括：
 
-```json
-{
-  "data": {
-    "name": "km-wiki",
-    "version": "0.1.0",
-    "dataDirReady": true,
-    "llmConfigured": false,
-    "capabilities": {
-      "sourceUpload": true,
-      "ingest": true,
-      "chat": true,
-      "graph": true
-    }
-  }
-}
-```
+- `DATA_DIR` 初始化成功
+- 基础目录已建立
+- 任务恢复扫描已完成
 
-### LLM Config
+### LLM 配置
 
 ```text
 GET  /api/v1/config/llm
@@ -309,9 +424,9 @@ PUT  /api/v1/config/llm
 POST /api/v1/config/llm/test
 ```
 
-`PUT` accepts the full config. If `apiKey` is empty and an existing key is present, preserve the existing key unless `clearApiKey` is true.
+`/test` 必须在配置完整时执行一次真实最小请求，而不是仅做字段校验。
 
-### Sources
+### 资料
 
 ```text
 GET    /api/v1/sources
@@ -321,28 +436,27 @@ DELETE /api/v1/sources/{id}
 POST   /api/v1/sources/{id}/ingest
 ```
 
-`POST /api/v1/sources` accepts `multipart/form-data` with a `file` field. MVP supports `.md` and `.txt`.
+约束：
 
-`POST /api/v1/sources/{id}/ingest` creates a job and returns immediately:
+- 上传使用 `multipart/form-data`。
+- 使用 `http.MaxBytesReader` 控制上传上限。
+- 支持 `.md`、`.markdown`、`.txt`。
+- 预留 MVP+1：`POST /api/v1/sources/text` 供自动化客户端直接提交文本。
 
-```json
-{
-  "data": {
-    "jobId": "job_20260423_153001_cd34"
-  }
-}
-```
-
-### Jobs
+### 任务
 
 ```text
 GET /api/v1/jobs
 GET /api/v1/jobs/{id}
 ```
 
-The MVP can run jobs in-process with goroutines. Job state is persisted so refreshes do not lose status.
+`GET /api/v1/jobs` 至少支持：
 
-### Wiki Pages
+- `status`
+- `limit`
+- `cursor`
+
+### 普通 Wiki 页面
 
 ```text
 GET    /api/v1/pages
@@ -352,299 +466,265 @@ PUT    /api/v1/pages/{slug}
 DELETE /api/v1/pages/{slug}
 ```
 
-`GET /api/v1/pages/{slug}` returns:
-
-```json
-{
-  "data": {
-    "page": {
-      "slug": "example",
-      "title": "Example",
-      "type": "source",
-      "updatedAt": "2026-04-23T15:31:00+08:00",
-      "sources": ["src_20260423_153000_ab12"],
-      "links": ["related-topic"]
-    },
-    "content": "# Example\n\n..."
-  }
-}
-```
-
-`PUT` accepts Markdown content and optional metadata fields. The server validates slug and preserves safe frontmatter.
-
-### Search
+### 特殊 Wiki 文档
 
 ```text
-GET /api/v1/search?q=keyword&limit=20
+GET /api/v1/wiki/special/{name}
+PUT /api/v1/wiki/special/{name}
 ```
 
-MVP search is simple text search over wiki page titles and bodies. Return snippets and matched page metadata.
+其中 `{name}` 仅允许：
 
-### Graph
+- `index`
+- `overview`
+- `log`
+
+规则：
+
+- `log` 的 `PUT` 默认返回 `409 KM_CONFLICT` 或 `405`。
+- `index` 与 `overview` 的 `PUT` 需要 revision。
+
+### 搜索
+
+```text
+GET /api/v1/search?q=keyword&limit=20&cursor=
+```
+
+搜索结果应返回：
+
+- `slug`
+- `title`
+- `type`
+- `snippet`
+- `score`
+
+### 图谱
 
 ```text
 GET /api/v1/graph
 ```
 
-The graph is derived from `[[wikilink]]` references in page bodies.
-
-```json
-{
-  "data": {
-    "nodes": [
-      { "id": "example", "label": "Example", "type": "source" }
-    ],
-    "edges": [
-      { "source": "example", "target": "related-topic", "type": "wikilink" }
-    ]
-  }
-}
-```
-
-### Chat
+### 对话
 
 ```text
 POST /api/v1/chat
 ```
 
-Request:
+请求：
 
 ```json
 {
   "message": "What does this wiki say about X?",
-  "conversationId": "optional-client-id",
+  "conversationId": "client-side-id",
   "maxPages": 6
 }
 ```
 
-Response:
+说明：
 
-```json
-{
-  "data": {
-    "answer": "Answer based on wiki pages...",
-    "references": [
-      { "slug": "example", "title": "Example" }
-    ]
-  }
-}
-```
+- `conversationId` 第一版只作为客户端分组标识，不承诺服务端持久化会话。
+- 如果已配置 LLM，服务端必须先检索 Wiki 页面和特殊文档，再调用 LLM 生成回答。
+- 如果未配置 LLM，服务端返回确定性 fallback 摘要。
+- 响应必须带 `references`。
 
-If no LLM is configured, return a deterministic fallback answer containing the best matching snippets and references.
+## Ingest 设计
 
-## Ingest Design
+Ingest 是本项目最重要的后端行为。
 
-The ingest pipeline should be conservative and observable.
+### 触发语义
 
-Steps:
+1. 校验 source 存在。
+2. 如果该 source 已有未完成 ingest job，返回 `409 KM_CONFLICT`。
+3. 创建 job，并记录状态迁移。
 
-1. Load source metadata and content.
-2. Read existing `wiki/index.md` and `wiki/overview.md` if present.
-3. If no LLM is configured, generate a fallback source summary page.
-4. If LLM is configured, ask the LLM for a structured `WikiPatch`.
-5. Validate every proposed page slug and Markdown payload.
-6. Write pages atomically.
-7. Update `index.md`, `overview.md`, and append `log.md`.
-8. Mark job as succeeded or failed.
+### 读取上下文
 
-The backend should prefer a typed patch contract over free-form file blocks.
+服务端需要读取：
 
-```json
-{
-  "pages": [
-    {
-      "slug": "example",
-      "title": "Example",
-      "type": "source",
-      "content": "# Example\n\n...",
-      "sources": ["src_20260423_153000_ab12"],
-      "related": []
-    }
-  ],
-  "indexMarkdown": "# Index\n\n...",
-  "overviewMarkdown": "# Overview\n\n...",
-  "logEntryMarkdown": "## [2026-04-23] ingest | Example\n\n..."
-}
-```
+- source 正文与元数据
+- `index.md`
+- `overview.md`
+- 最多 5 个相关既有页面
 
-This differs from `llm_wiki` file blocks because the backend owns validation and write semantics. The LLM proposes content; the server decides what is allowed to hit disk.
+相关页面选择策略可以简单，但必须存在，例如：
 
-Minimum fallback source page:
+- 基于 source 标题词和正文关键词与 page title/body 的文本匹配
+- 从 `index.md` 找到最相关条目
 
-```markdown
----
-type: source
-title: Example
-created: 2026-04-23
-updated: 2026-04-23
-sources:
-  - src_20260423_153000_ab12
-tags: []
-related: []
----
+这样才能保留 `llm_wiki` 的“增量维护现有知识页”思想，而不是退化成“每个 source 只生成一页”。
 
-# Example
+### 降级路径
 
-This page was generated without an LLM. It preserves the uploaded source as an initial wiki artifact.
+如果未配置 LLM：
 
-## Source Excerpt
+- 生成 source summary 页
+- 更新 `index.md`
+- 更新 `overview.md`
+- 追加 `log.md`
 
-...
-```
+系统仍然可用。
 
-## Frontend Page Requirements
+### LLM 路径
 
-This design does not implement frontend code. It defines the pages the frontend will need.
+如果已配置 LLM：
 
-### Setup Page
+1. 构造结构化 prompt，要求仅返回 `WikiPatch` JSON。
+2. 把 source、`index.md`、`overview.md`、相关页面上下文传给模型。
+3. 校验 patch。
+4. 生成最终 frontmatter。
+5. 在临时目录中准备页面与特殊文档。
+6. 在全局 mutation lock 内一次提交。
+7. 更新 job、source、warnings。
 
-Purpose: configure LLM access.
+### 启动恢复
 
-Required functions:
+应用启动时必须扫描 `jobs/*.json`：
 
-- View masked current LLM config.
-- Enter API key, base URL, and model.
-- Test connection.
-- Show clear success/failure state.
+- 将 `queued` 或 `running` job 标记为 `failed`
+- 使用 `KM_JOB_INTERRUPTED`
+- 回写 source 的 `ingestStatus`
 
-APIs:
+这样前端和运维都能看到“上一轮在重启时中断”。
 
-- `GET /api/v1/config/llm`
-- `PUT /api/v1/config/llm`
-- `POST /api/v1/config/llm/test`
+## 对话设计
 
-### Sources Page
+对话不是直接面向原始资料，而是面向 Wiki。
 
-Purpose: manage raw documents.
+### 已配置 LLM
 
-Required functions:
+流程：
 
-- Upload `.md` and `.txt`.
-- List sources.
-- Open source metadata.
-- Trigger ingest.
-- Delete source.
-- Link to latest ingest job.
+1. 搜索普通页面。
+2. 读取 `index.md` 与 `overview.md`。
+3. 选取最多 `maxPages` 个页面作为上下文。
+4. 调用 LLM 输出答案。
+5. 返回 `answer + references`。
 
-APIs:
+### 未配置 LLM
 
-- `GET /api/v1/sources`
-- `POST /api/v1/sources`
-- `GET /api/v1/sources/{id}`
-- `DELETE /api/v1/sources/{id}`
-- `POST /api/v1/sources/{id}/ingest`
+流程：
 
-### Activity Page
+1. 搜索普通页面。
+2. 拼接最相关片段。
+3. 返回确定性答案和引用列表。
 
-Purpose: inspect ingest progress and failures.
+## 前端页面需求
 
-Required functions:
+此处只定义前端需要的页面和能力，不实现前端。
 
-- List jobs newest first.
-- View job status, timestamps, outputs, and errors.
-- Jump from job outputs to generated pages.
+### 设置页
 
-APIs:
+能力：
 
-- `GET /api/v1/jobs`
-- `GET /api/v1/jobs/{id}`
+- 查看当前脱敏配置
+- 输入 base URL / model / API Key
+- 测试连通性
+- 清理或更新 Key
 
-### Wiki Page
+### 资料页
 
-Purpose: browse and edit generated knowledge.
+能力：
 
-Required functions:
+- 上传 `.md/.markdown/.txt`
+- 查看资料列表与 ingest 状态
+- 打开资料元数据
+- 触发 ingest
+- 删除未被引用的资料
 
-- List pages.
-- Open page content.
-- Create a manual page.
-- Edit and save Markdown.
-- Delete page.
-- Show page source references and wikilinks.
+### 活动页
 
-APIs:
+能力：
 
-- `GET /api/v1/pages`
-- `POST /api/v1/pages`
-- `GET /api/v1/pages/{slug}`
-- `PUT /api/v1/pages/{slug}`
-- `DELETE /api/v1/pages/{slug}`
+- 查看 job 列表
+- 按状态过滤
+- 查看 warnings / error / 产物
+- 从 job 跳转到页面
 
-### Search Page
+### Wiki 页
 
-Purpose: find wiki pages quickly.
+能力：
 
-Required functions:
+- 浏览普通页面
+- 新建页面
+- 编辑页面
+- 基于 revision 保存
+- 删除页面
 
-- Search by keyword.
-- Show snippets.
-- Open matching page.
+### Wiki 首页/特殊文档面板
 
-API:
+能力：
 
-- `GET /api/v1/search`
+- 查看 `index`
+- 查看 `overview`
+- 查看 `log`
+- 手工编辑 `index` 与 `overview`
+- `log` 只读
 
-### Chat Page
+### 搜索页
 
-Purpose: ask questions against the wiki.
+能力：
 
-Required functions:
+- 搜索页面
+- 显示 snippet
+- 跳转到页面
 
-- Send a question.
-- Show answer.
-- Show cited wiki pages.
-- Work in fallback snippet mode when no LLM is configured.
+### 对话页
 
-API:
+能力：
 
-- `POST /api/v1/chat`
+- 发送问题
+- 展示 answer
+- 展示 references
+- LLM 未配置时显示 fallback 模式提示
 
-### Graph Page
+### 图谱页
 
-Purpose: visualize relationships later without changing backend.
+能力：
 
-MVP frontend may show a simple table first. The backend should already expose graph-ready data.
+- 首版只需消费 `GET /api/v1/graph`
+- 即使前端先只做列表视图，后端数据契约也必须稳定
 
-API:
+## 测试策略
 
-- `GET /api/v1/graph`
+必须覆盖：
 
-## Testing Strategy
+- slug/path 校验
+- 原子写
+- 列表分页与 envelope
+- LLM Key 脱敏
+- 上传大小限制
+- source 删除冲突
+- revision 冲突
+- fallback ingest
+- LLM ingest patch 校验
+- 相关页面选择
+- startup job recovery
+- LLM chat 与 fallback chat
+- 特殊文档读写
+- 图谱提取
 
-Backend tests should cover:
+还必须覆盖容器运行验证：
 
-- Safe slug and path validation.
-- Atomic JSON and Markdown storage helpers.
-- LLM config masking and key preservation.
-- Source upload validation.
-- Ingest fallback path without LLM.
-- Ingest patch validation with a fake LLM.
-- Page CRUD.
-- Search snippets.
-- Graph extraction from wikilinks.
-- Chat fallback without LLM.
+1. `docker build` 成功。
+2. `docker run` 成功。
+3. `/health` 与 `/api/v1/app` 可访问。
+4. `/data` 可写。
+5. 完成一次 source upload -> ingest -> pages -> chat。
+6. 容器重启后，source/page/job 仍存在。
 
-Manual smoke test:
+## 实施顺序
 
-1. Start server with a temporary `DATA_DIR`.
-2. Open `/health`.
-3. Upload a `.md` source.
-4. Trigger ingest.
-5. Confirm job succeeds.
-6. Confirm a page appears.
-7. Search for a term from the source.
-8. Ask chat a question and confirm references are returned.
-
-## Implementation Order
-
-1. HTTP API skeleton and JSON envelope.
-2. Storage helpers and data directory bootstrap.
-3. LLM config API.
-4. Source upload/list/get/delete.
-5. Page CRUD.
-6. Job persistence and ingest fallback.
-7. Typed LLM interface and OpenAI-compatible client.
-8. LLM ingest patch flow with fake-client tests.
-9. Search, graph, and chat fallback.
-10. Static web serving remains minimal until frontend implementation starts.
-
+1. HTTP 骨架、健康检查、启动约束
+2. 存储层、原子写、mutation lock
+3. LLM 配置 API 与真实 test
+4. Source API
+5. Page API + 特殊文档 API + revision
+6. Jobs 与启动恢复
+7. Fallback ingest
+8. Search + Graph
+9. Chat fallback
+10. OpenAI-compatible LLM client
+11. LLM ingest patch
+12. LLM-backed Wiki Chat
+13. OpenAPI、日志、优雅退出
+14. Docker/运行时/persistence 验证

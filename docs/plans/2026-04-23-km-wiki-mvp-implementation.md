@@ -1,189 +1,119 @@
-# km-wiki MVP Implementation Plan
+# km-wiki MVP 实施计划
 
 > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
 
-**Goal:** Build the minimal backend for the single-tenant, API-first `km-wiki` web application.
+**Goal:** 构建 `km-wiki` 最小可运行后端，使其能在云平台容器中完成 `配置 Key -> 上传资料 -> ingest -> 浏览/编辑 -> 搜索/对话` 的完整闭环。
 
-**Architecture:** The Go server exposes stable `/api/v1` contracts and stores all tenant data under `DATA_DIR`. The first implementation uses standard library HTTP, JSON, multipart upload, and filesystem persistence so the app remains easy to containerize and operate as a web single binary. LLM behavior is behind an interface; the app remains usable through deterministic fallback behavior when no API key is configured.
+**Architecture:** 服务端以 Go 标准库 HTTP 为基础，所有业务能力暴露为稳定的 `/api/v1` 契约，数据统一落盘到 `DATA_DIR`。LLM 只是可插拔能力层；未配置 LLM 时系统必须仍然可用，已配置 LLM 时则补齐 Wiki-first ingest 与 Wiki-first chat。
 
-**Tech Stack:** Go 1.23, standard library `net/http`, file-based JSON/Markdown storage, React/Vite static assets served by the Go server later.
+**Tech Stack:** Go 1.23、`net/http`、文件型 JSON/Markdown 存储、OpenAI-compatible HTTP 客户端、同容器静态资源托管。
 
 ---
 
-## Working Rules
+## 工作规则
 
-- Work in `E:\Project\cloud-kmsoft-top\apps\km-wiki`.
-- Do not implement frontend pages in this plan.
-- Use @test-driven-development for each backend behavior.
-- Use @systematic-debugging for every failing test or unexpected runtime behavior.
-- Use @verification-before-completion before claiming the backend is done.
-- Keep commits small and tied to each task.
-- Run `gofmt` before every commit that touches Go files.
-- Run `go test ./...` before every commit unless the step explicitly says to run a narrower failing test first.
+- 工作目录：`E:\Project\cloud-kmsoft-top\apps\km-wiki`
+- 本计划只实现后端与运行契约，不实现前端页面代码。
+- 每个任务都遵循 TDD：先写失败测试，再实现，再验证。
+- 所有写盘逻辑必须通过统一存储层，禁止 handler 直接操作文件。
+- 所有 Wiki 写入共享全局 mutation lock。
+- 普通页面和特殊文档保存必须有 revision 冲突检测。
+- 每次提交前运行 `gofmt` 和该任务对应的验证命令。
+- 所有 `git add` / `git commit` 示例默认在仓库根目录 `apps/km-wiki` 执行；如果前一条命令进入了 `server`，提交前先 `cd ..`。
+- 每个任务完成后再继续下一任务，不跨任务堆改动。
 
-## Task 1: HTTP API Foundation
+## Task 1：HTTP 骨架与启动就绪约束
 
 **Files:**
 
 - Modify: `server/cmd/main.go`
 - Create: `server/internal/httpapi/server.go`
 - Create: `server/internal/httpapi/response.go`
-- Create: `server/internal/httpapi/response_test.go`
 - Create: `server/internal/httpapi/server_test.go`
+- Create: `server/internal/httpapi/response_test.go`
 
-**Step 1: Write failing response envelope tests**
+**Step 1：先写失败测试**
 
-Create `server/internal/httpapi/response_test.go`:
+覆盖：
+
+- `GET /health` 返回 200。
+- `GET /api/v1/app` 返回 `name/version/dataDirReady/capabilities`。
+- 如果启动前 `DATA_DIR` 初始化失败，`main` 或 server factory 返回错误。
+
+建议测试断言：
 
 ```go
-package httpapi
-
-import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"testing"
-)
-
-func TestWriteJSONWrapsData(t *testing.T) {
-	rec := httptest.NewRecorder()
-
-	WriteJSON(rec, http.StatusCreated, map[string]string{"id": "abc"})
-
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want %d", rec.Code, http.StatusCreated)
-	}
-	if got := rec.Header().Get("Content-Type"); got != "application/json" {
-		t.Fatalf("content-type = %q", got)
-	}
-
-	var body map[string]map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if body["data"]["id"] != "abc" {
-		t.Fatalf("data.id = %q", body["data"]["id"])
-	}
-}
-
-func TestWriteErrorWrapsError(t *testing.T) {
-	rec := httptest.NewRecorder()
-
-	WriteError(rec, http.StatusBadRequest, "KM_VALIDATION_FAILED", "bad input", map[string]string{"field": "name"})
-
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
-	}
-
-	var body struct {
-		Error struct {
-			Code    string            `json:"code"`
-			Message string            `json:"message"`
-			Details map[string]string `json:"details"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if body.Error.Code != "KM_VALIDATION_FAILED" {
-		t.Fatalf("code = %q", body.Error.Code)
-	}
-	if body.Error.Details["field"] != "name" {
-		t.Fatalf("details not preserved")
-	}
+type appInfo struct {
+	Name         string `json:"name"`
+	Version      string `json:"version"`
+	DataDirReady bool   `json:"dataDirReady"`
 }
 ```
 
-**Step 2: Write failing server route tests**
-
-Create `server/internal/httpapi/server_test.go`:
-
-```go
-package httpapi
-
-import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"testing"
-)
-
-func TestHealth(t *testing.T) {
-	srv := NewServer(Config{DataDir: t.TempDir()})
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
-
-	srv.Handler().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d", rec.Code)
-	}
-}
-
-func TestAppInfo(t *testing.T) {
-	srv := NewServer(Config{DataDir: t.TempDir(), Version: "test"})
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/app", nil)
-
-	srv.Handler().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d", rec.Code)
-	}
-
-	var body struct {
-		Data struct {
-			Name    string `json:"name"`
-			Version string `json:"version"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if body.Data.Name != "km-wiki" || body.Data.Version != "test" {
-		t.Fatalf("unexpected app info: %+v", body.Data)
-	}
-}
-```
-
-**Step 3: Run tests to verify failure**
+**Step 2：运行测试确认失败**
 
 Run:
 
 ```powershell
-go test ./internal/httpapi -run TestWriteJSONWrapsData
+cd server
+go test ./internal/httpapi -run "Health|App"
 ```
 
-Expected: FAIL because `WriteJSON` and package files do not exist.
+Expected：FAIL，因为 server/response 还不存在。
 
-**Step 4: Implement minimal HTTP foundation**
+**Step 3：实现最小 HTTP 基础设施**
 
-Implement:
+实现：
 
-- `WriteJSON(w http.ResponseWriter, status int, data any)`
-- `WriteList(w http.ResponseWriter, status int, data any, count int)`
-- `WriteError(w http.ResponseWriter, status int, code, message string, details any)`
-- `Server` struct with `Handler() http.Handler`
+- `WriteJSON`
+- `WriteList`
+- `WriteError`
+- `Server` 结构体
 - `GET /health`
 - `GET /api/v1/app`
-- `main.go` reading `PORT`, `DATA_DIR`, and starting the server.
+- `main.go` 读取 `PORT`、`DATA_DIR`、`PUBLIC_DIR`
 
-Use standard library only.
+要求：
 
-**Step 5: Verify and commit**
+- 只有在依赖初始化成功后才开始监听。
+- `/health` 不能在未初始化成功时假装健康。
+
+**Step 4：补充 capability 字段**
+
+`GET /api/v1/app` 至少返回：
+
+```json
+{
+  "data": {
+    "name": "km-wiki",
+    "version": "0.1.0",
+    "dataDirReady": true,
+    "capabilities": {
+      "sourceUpload": true,
+      "ingest": true,
+      "chat": true,
+      "graph": true
+    }
+  }
+}
+```
+
+**Step 5：验证并提交**
 
 Run:
 
 ```powershell
+cd server
 gofmt -w cmd/main.go internal/httpapi
-go test ./...
-git add cmd/main.go internal/httpapi
-git commit -m "feat: add km-wiki HTTP API foundation"
+go test ./internal/httpapi
+cd ..
+git add server/cmd/main.go server/internal/httpapi
+git commit -m "feat: add HTTP API skeleton and readiness checks"
 ```
 
-Expected: PASS.
+Expected：PASS。
 
-## Task 2: Filesystem Storage Helpers
+## Task 2：存储层、原子写与 Wiki 写锁
 
 **Files:**
 
@@ -191,100 +121,73 @@ Expected: PASS.
 - Create: `server/internal/storage/storage_test.go`
 - Modify: `server/internal/httpapi/server.go`
 
-**Step 1: Write failing tests for data directory bootstrap**
+**Step 1：写失败测试**
 
-Create tests for:
+测试点：
 
-- `New(dataDir)` creates `config`, `raw/sources`, `wiki/pages`, and `jobs`.
-- Empty `dataDir` is rejected.
-- `DataDir()` returns a cleaned absolute path.
+- `New(dataDir)` 创建 `config/raw/sources/wiki/pages/jobs`
+- `ValidateSlug` 拒绝非法 slug
+- `ResolveRelativePath` 拒绝 `..`、绝对路径、反斜杠
+- `WriteJSONAtomic` / `WriteTextAtomic` 成功
+- `WithWikiMutationLock` 串行执行
 
-Test skeleton:
-
-```go
-func TestNewCreatesDirectories(t *testing.T) {
-	root := t.TempDir()
-	store, err := New(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, rel := range []string{"config", "raw/sources", "wiki/pages", "jobs"} {
-		if _, err := os.Stat(filepath.Join(store.DataDir(), rel)); err != nil {
-			t.Fatalf("%s missing: %v", rel, err)
-		}
-	}
-}
-```
-
-**Step 2: Write failing tests for slug/path safety**
-
-Test cases:
+建议非法 slug 集合：
 
 ```go
-valid := []string{"example", "example-page-1"}
-invalid := []string{"", "Example", "../x", "a/b", "a_b", ".hidden", "a\\b"}
+invalid := []string{"", "A", "../x", "a/b", "a_b", ".hidden", "a\\b"}
 ```
 
-Expected valid slugs pass and invalid slugs fail.
-
-**Step 3: Write failing tests for atomic JSON and text writes**
-
-Test:
-
-- `WriteJSONAtomic("config/test.json", value)` then `ReadJSON`.
-- `WriteTextAtomic("wiki/pages/example.md", "# Example")` then `ReadText`.
-- Unsafe relative paths are rejected.
-
-**Step 4: Run tests to verify failure**
+**Step 2：运行测试确认失败**
 
 Run:
 
 ```powershell
+cd server
 go test ./internal/storage
 ```
 
-Expected: FAIL because storage package is not implemented.
+Expected：FAIL。
 
-**Step 5: Implement storage package**
+**Step 3：实现存储层**
 
-Implement:
+实现：
 
-- `type Store struct { dataDir string }`
+- `type Store struct`
 - `func New(dataDir string) (*Store, error)`
 - `func (s *Store) DataDir() string`
 - `func ValidateSlug(slug string) error`
-- `func (s *Store) ReadJSON(rel string, dst any) error`
-- `func (s *Store) WriteJSONAtomic(rel string, value any) error`
 - `func (s *Store) ReadText(rel string) (string, error)`
-- `func (s *Store) WriteTextAtomic(rel string, text string) error`
-- safe relative path resolver.
+- `func (s *Store) WriteTextAtomic(rel string, content string) error`
+- `func (s *Store) ReadJSON(rel string, dst any) error`
+- `func (s *Store) WriteJSONAtomic(rel string, v any) error`
+- `func (s *Store) WithWikiMutationLock(fn func() error) error`
 
-Atomic write rules:
+**Step 4：实现 staged write 能力**
 
-- Ensure parent directory exists.
-- Write to `.<base>.tmp-*`.
-- Close file.
-- Rename to target.
+为后续 patch 提前补一个能力：
 
-**Step 6: Wire storage into server config**
+- 创建临时目录
+- 在临时目录写入目标文件
+- 校验完成后再提交到正式目录
 
-Modify `httpapi.NewServer` to initialize storage and expose `dataDirReady` from `/api/v1/app`.
+第一版可以只暴露辅助函数，不急着被业务层调用。
 
-**Step 7: Verify and commit**
+**Step 5：验证并提交**
 
 Run:
 
 ```powershell
+cd server
 gofmt -w internal/storage internal/httpapi
-go test ./...
-git add internal/storage internal/httpapi
-git commit -m "feat: add file storage helpers"
+go test ./internal/storage ./internal/httpapi
+cd ..
+git add server/internal/storage server/internal/httpapi
+git commit -m "feat: add storage layer and wiki mutation lock"
 ```
 
-Expected: PASS.
+Expected：PASS。
 
-## Task 3: LLM Config API
+## Task 3：LLM 配置 API 与真实连通性测试
 
 **Files:**
 
@@ -292,17 +195,40 @@ Expected: PASS.
 - Create: `server/internal/config/config_test.go`
 - Modify: `server/internal/httpapi/server.go`
 
-**Step 1: Write failing config service tests**
+**Step 1：写失败测试**
 
-Test:
+测试点：
 
-- Missing config returns empty defaults with `APIKeySet=false`.
-- Saving config writes `config/llm.json`.
-- Reading config masks API key preview.
-- Updating with empty `apiKey` preserves existing key.
-- Updating with `clearApiKey=true` removes key.
+- 空配置读取时返回默认值与 `apiKeySet=false`
+- 保存配置后落盘 `config/llm.json`
+- 读取结果永不返回原始 API Key
+- 空 `apiKey` 更新时保留已有 key
+- `clearApiKey=true` 时清空 key
 
-Use this model:
+**Step 2：补 HTTP 层失败测试**
+
+覆盖：
+
+- `GET /api/v1/config/llm`
+- `PUT /api/v1/config/llm`
+- `POST /api/v1/config/llm/test`
+
+其中 `/test` 必须通过可注入 fake client 或 `httptest.Server` 做“真实最小请求”，不能只是本地字段校验。
+
+**Step 3：运行失败测试**
+
+Run:
+
+```powershell
+cd server
+go test ./internal/config ./internal/httpapi -run "Config|LLM"
+```
+
+Expected：FAIL。
+
+**Step 4：实现配置服务**
+
+字段：
 
 ```go
 type LLMConfig struct {
@@ -314,36 +240,13 @@ type LLMConfig struct {
 }
 ```
 
-**Step 2: Write failing HTTP tests**
+约束：
 
-Add tests for:
+- `provider` 第一版只允许 `openai-compatible`
+- `baseUrl` 必须是 `http://` 或 `https://`
+- 预览值只显示前 3 位和后 4 位
 
-- `GET /api/v1/config/llm`
-- `PUT /api/v1/config/llm`
-- `POST /api/v1/config/llm/test`
-
-For MVP, the test endpoint may only validate config shape and return success when base URL, model, and API key are present. A real remote request is not required in this task.
-
-**Step 3: Run tests to verify failure**
-
-Run:
-
-```powershell
-go test ./internal/config ./internal/httpapi -run Config
-```
-
-Expected: FAIL because handlers and config service do not exist.
-
-**Step 4: Implement config service**
-
-Implement:
-
-- Default provider: `openai-compatible`.
-- Default base URL: `https://api.openai.com/v1`.
-- Mask preview as first 3 visible characters, ellipsis, last 4 when key length allows.
-- Never return raw API key from read handlers.
-
-**Step 5: Implement HTTP handlers**
+**Step 5：实现 HTTP handler**
 
 Routes:
 
@@ -353,27 +256,27 @@ PUT  /api/v1/config/llm
 POST /api/v1/config/llm/test
 ```
 
-Validation:
+`/test` 发送最小消息：
 
-- Provider must be `openai-compatible`.
-- Base URL, if set, must start with `http://` or `https://`.
-- Model is required for test.
-- API key is required for test.
+```text
+Reply with exactly: ok
+```
 
-**Step 6: Verify and commit**
+**Step 6：验证并提交**
 
 Run:
 
 ```powershell
+cd server
 gofmt -w internal/config internal/httpapi
+go test ./internal/config ./internal/httpapi
 go test ./...
-git add internal/config internal/httpapi
-git commit -m "feat: add LLM config API"
+cd ..
+git add server/internal/config server/internal/httpapi
+git commit -m "feat: add LLM config API and real connection test"
 ```
 
-Expected: PASS.
-
-## Task 4: Source Upload and Source CRUD
+## Task 4：Source 上传、列表与安全删除
 
 **Files:**
 
@@ -381,69 +284,55 @@ Expected: PASS.
 - Create: `server/internal/sources/sources_test.go`
 - Modify: `server/internal/httpapi/server.go`
 
-**Step 1: Write failing source service tests**
+**Step 1：写失败测试**
 
-Test:
+覆盖：
 
-- Create source from filename and content.
-- Reject unsupported extensions.
-- Reject empty content.
-- List sources newest first.
-- Get source by ID.
-- Delete source by ID.
+- 创建 source
+- 仅支持 `.md/.markdown/.txt`
+- 空文件拒绝
+- 超过 `MAX_UPLOAD_BYTES` 拒绝
+- 列表支持 `limit/cursor/sort`
+- 未 ingest 的 source 可删除
+- 已 ingest 或被页面引用的 source 删除返回 `409`
 
-Source metadata fields:
+**Step 2：写 HTTP 上传失败测试**
 
-```go
-type Source struct {
-	ID           string `json:"id"`
-	Title        string `json:"title"`
-	Filename     string `json:"filename"`
-	ContentType  string `json:"contentType"`
-	Size         int64  `json:"size"`
-	CreatedAt    string `json:"createdAt"`
-	UpdatedAt    string `json:"updatedAt"`
-	IngestStatus string `json:"ingestStatus"`
-	LastJobID     string `json:"lastJobId,omitempty"`
-}
-```
+使用 `multipart.NewWriter` 覆盖：
 
-**Step 2: Write failing HTTP upload tests**
+- `POST /api/v1/sources`
+- `GET /api/v1/sources`
+- `GET /api/v1/sources/{id}`
+- `DELETE /api/v1/sources/{id}`
 
-Use `multipart.NewWriter` and test:
-
-- `POST /api/v1/sources` returns created source.
-- `GET /api/v1/sources` includes it.
-- `GET /api/v1/sources/{id}` returns metadata.
-- `DELETE /api/v1/sources/{id}` removes it.
-
-**Step 3: Run tests to verify failure**
+**Step 3：运行测试确认失败**
 
 Run:
 
 ```powershell
-go test ./internal/sources ./internal/httpapi -run Source
+cd server
+go test ./internal/sources ./internal/httpapi -run "Source|Upload"
 ```
 
-Expected: FAIL because source service and handlers do not exist.
+Expected：FAIL。
 
-**Step 4: Implement source service**
+**Step 4：实现 Source 服务**
 
-Storage:
+目录结构：
 
 ```text
 raw/sources/{source_id}/original.md
 raw/sources/{source_id}/meta.json
 ```
 
-Rules:
+要求：
 
-- Preserve original filename in metadata only.
-- Normalize title from filename without extension.
-- Support `.md`, `.markdown`, `.txt`.
-- For `.txt`, store as `original.md` with plain text content.
+- `.txt` 也以文本形式保存到 `original.md`
+- 标题默认由文件名推导
+- `http.MaxBytesReader` 强制大小上限
+- 默认上限通过环境变量 `MAX_UPLOAD_BYTES` 配置
 
-**Step 5: Implement HTTP handlers**
+**Step 5：实现 HTTP handler**
 
 Routes:
 
@@ -454,20 +343,25 @@ GET    /api/v1/sources/{id}
 DELETE /api/v1/sources/{id}
 ```
 
-**Step 6: Verify and commit**
+删除规则：
+
+- 若 `ingestStatus != pending` 或任一页面 `sources` 引用该 source，则返回 `409 KM_CONFLICT`
+
+**Step 6：验证并提交**
 
 Run:
 
 ```powershell
+cd server
 gofmt -w internal/sources internal/httpapi
+go test ./internal/sources ./internal/httpapi
 go test ./...
-git add internal/sources internal/httpapi
-git commit -m "feat: add source upload API"
+cd ..
+git add server/internal/sources server/internal/httpapi
+git commit -m "feat: add source upload and safe delete API"
 ```
 
-Expected: PASS.
-
-## Task 5: Wiki Page CRUD
+## Task 5：普通页面 API、特殊文档 API 与 revision 冲突控制
 
 **Files:**
 
@@ -475,50 +369,41 @@ Expected: PASS.
 - Create: `server/internal/wiki/wiki_test.go`
 - Modify: `server/internal/httpapi/server.go`
 
-**Step 1: Write failing wiki service tests**
+**Step 1：写失败测试**
 
-Test:
+普通页面：
 
-- Create page with slug and Markdown content.
-- List pages.
-- Read page content.
-- Update page content.
-- Delete page.
-- Extract title from frontmatter or `# Heading`.
-- Extract `[[wikilink]]` links.
+- 新建页面
+- 列表页面
+- `GET /api/v1/pages` 支持 `limit/cursor/sort`
+- 读取页面
+- revision 正确时更新成功
+- revision 过期时返回 `409`
+- 删除页面
+- 提取标题与 wikilinks
 
-**Step 2: Write failing HTTP tests**
+特殊文档：
 
-Test:
+- 读取 `index`
+- 读取 `overview`
+- 读取 `log`
+- 更新 `index/overview` 需要 revision
+- 更新 `log` 返回冲突或方法不允许
 
-- `POST /api/v1/pages`
-- `GET /api/v1/pages`
-- `GET /api/v1/pages/{slug}`
-- `PUT /api/v1/pages/{slug}`
-- `DELETE /api/v1/pages/{slug}`
-
-Request shape:
-
-```json
-{
-  "slug": "example",
-  "content": "# Example\n\nBody"
-}
-```
-
-**Step 3: Run tests to verify failure**
+**Step 2：运行失败测试**
 
 Run:
 
 ```powershell
-go test ./internal/wiki ./internal/httpapi -run Page
+cd server
+go test ./internal/wiki ./internal/httpapi -run "Page|Special|Revision"
 ```
 
-Expected: FAIL because wiki service and handlers do not exist.
+Expected：FAIL。
 
-**Step 4: Implement wiki service**
+**Step 3：实现 Wiki 服务**
 
-Storage:
+目录：
 
 ```text
 wiki/pages/{slug}.md
@@ -527,14 +412,13 @@ wiki/overview.md
 wiki/log.md
 ```
 
-Rules:
+revision 建议实现：
 
-- Validate slug through `storage.ValidateSlug`.
-- Page list reads all `.md` files under `wiki/pages`.
-- Do not expose absolute paths.
-- Preserve Markdown exactly on update, except optional newline normalization.
+- 第一版直接用内容哈希或递增版本号
+- 读接口返回 revision
+- 写接口要求客户端回传 revision
 
-**Step 5: Implement HTTP handlers**
+**Step 4：实现普通页面与特殊文档接口**
 
 Routes:
 
@@ -544,144 +428,205 @@ POST   /api/v1/pages
 GET    /api/v1/pages/{slug}
 PUT    /api/v1/pages/{slug}
 DELETE /api/v1/pages/{slug}
+GET    /api/v1/wiki/special/{name}
+PUT    /api/v1/wiki/special/{name}
 ```
 
-**Step 6: Verify and commit**
+**Step 5：把 log 设为只读**
+
+`PUT /api/v1/wiki/special/log` 直接返回错误，不开放手工修改。
+
+**Step 6：验证并提交**
 
 Run:
 
 ```powershell
+cd server
 gofmt -w internal/wiki internal/httpapi
+go test ./internal/wiki ./internal/httpapi
 go test ./...
-git add internal/wiki internal/httpapi
-git commit -m "feat: add wiki page CRUD API"
+cd ..
+git add server/internal/wiki server/internal/httpapi
+git commit -m "feat: add wiki pages, special docs, and revision checks"
 ```
 
-Expected: PASS.
-
-## Task 6: Jobs and Fallback Ingest
+## Task 6：Job 服务与启动恢复
 
 **Files:**
 
 - Create: `server/internal/jobs/jobs.go`
 - Create: `server/internal/jobs/jobs_test.go`
+- Modify: `server/cmd/main.go`
+- Modify: `server/internal/httpapi/server.go`
+
+**Step 1：写失败测试**
+
+覆盖：
+
+- 创建 job
+- 状态变更为 `running/succeeded/failed`
+- `warnings`、`result.pages`、`error.code/message/details`
+- 按 `status/limit/cursor` 列表
+- 启动恢复时把 `queued/running` 标成 `failed + KM_JOB_INTERRUPTED`
+
+**Step 2：运行失败测试**
+
+Run:
+
+```powershell
+cd server
+go test ./internal/jobs -run "Job|Recover"
+```
+
+Expected：FAIL。
+
+**Step 3：实现 Job 服务**
+
+字段至少包括：
+
+```go
+type JobError struct {
+	Code    string         `json:"code"`
+	Message string         `json:"message"`
+	Details map[string]any `json:"details,omitempty"`
+}
+
+type JobResultPage struct {
+	Slug  string `json:"slug"`
+	Title string `json:"title"`
+	Op    string `json:"op"`
+}
+```
+
+**Step 4：实现启动恢复**
+
+在 `main.go` 启动阶段：
+
+- 先初始化 storage
+- 再加载 job 服务
+- 扫描并修复中断 job
+- 最后才启动 HTTP server
+
+**Step 5：实现 HTTP 查询接口**
+
+Routes:
+
+```text
+GET /api/v1/jobs
+GET /api/v1/jobs/{id}
+```
+
+**Step 6：验证并提交**
+
+Run:
+
+```powershell
+cd server
+gofmt -w cmd/main.go internal/jobs internal/httpapi
+go test ./internal/jobs ./internal/httpapi
+go test ./...
+cd ..
+git add server/cmd/main.go server/internal/jobs server/internal/httpapi
+git commit -m "feat: add job persistence and startup recovery"
+```
+
+## Task 7：Fallback ingest、重复触发冲突与 overview 更新
+
+**Files:**
+
 - Create: `server/internal/ingest/ingest.go`
 - Create: `server/internal/ingest/ingest_test.go`
 - Modify: `server/internal/sources/sources.go`
 - Modify: `server/internal/httpapi/server.go`
 
-**Step 1: Write failing job service tests**
+**Step 1：写失败测试**
 
-Test:
+覆盖：
 
-- Create job.
-- Mark running.
-- Mark succeeded with outputs.
-- Mark failed with error.
-- List jobs newest first.
-- Get missing job returns not found.
+- 无 LLM 时 ingest 成功
+- 生成 source summary 页
+- 更新 `index.md`
+- 更新 `overview.md`
+- 追加 `log.md`
+- job `result.pages` 正确
+- source `ingestStatus` 正确
+- 同一 source 在 `queued|running` 时重复 ingest 返回 `409`
 
-**Step 2: Write failing fallback ingest tests**
-
-Test:
-
-- Given a source and no LLM config, ingest creates a source summary page.
-- Ingest updates `wiki/index.md`.
-- Ingest appends `wiki/log.md`.
-- Job outputs include generated page slug.
-- Source `ingestStatus` becomes `succeeded`.
-
-**Step 3: Write failing HTTP tests**
-
-Test:
-
-- `POST /api/v1/sources/{id}/ingest` returns `jobId`.
-- `GET /api/v1/jobs/{id}` returns final status after in-process runner completes.
-
-The first implementation may run ingest synchronously inside the handler after creating the job. Keep the API response shape as job-based so it can become async later without changing clients.
-
-**Step 4: Run tests to verify failure**
+**Step 2：运行失败测试**
 
 Run:
 
 ```powershell
-go test ./internal/jobs ./internal/ingest ./internal/httpapi -run "Job|Ingest"
+cd server
+go test ./internal/ingest ./internal/httpapi -run "Fallback|Ingest|Conflict"
 ```
 
-Expected: FAIL because jobs and ingest are not implemented.
+Expected：FAIL。
 
-**Step 5: Implement job service**
+**Step 3：实现 fallback ingest**
 
-Storage:
-
-```text
-jobs/{job_id}.json
-```
-
-Fields:
-
-- `id`
-- `type`
-- `status`
-- `sourceId`
-- `createdAt`
-- `startedAt`
-- `finishedAt`
-- `error`
-- `outputs`
-
-**Step 6: Implement fallback ingest**
-
-Generated page slug:
-
-- Prefer source title slug.
-- If conflict, append `-2`, `-3`, etc.
-
-Generated page content must include frontmatter and source excerpt.
-
-Update `index.md` with at least:
+最小生成页要求：
 
 ```markdown
-# Wiki Index
+---
+type: source
+title: Example
+created: 2026-04-23
+updated: 2026-04-23
+sources:
+  - src_...
+tags: []
+related: []
+---
 
-## Sources
+# Example
 
-- [[example]] - Generated from example.md
+## Source Excerpt
+...
 ```
 
-Append `log.md` with:
+**Step 4：在锁内提交特殊文档**
 
-```markdown
-## [2026-04-23] ingest | Example
+使用 `WithWikiMutationLock` 串行更新：
 
-- Source: src_...
-- Outputs: example
-```
+- 普通页面
+- `index.md`
+- `overview.md`
+- `log.md`
 
-**Step 7: Implement HTTP handlers**
+**Step 5：实现 HTTP 路由**
 
-Routes:
+Route:
 
 ```text
 POST /api/v1/sources/{id}/ingest
-GET  /api/v1/jobs
-GET  /api/v1/jobs/{id}
 ```
 
-**Step 8: Verify and commit**
+第一版允许同步执行 job，但 API 契约保持 job 化：
+
+```json
+{
+  "data": {
+    "jobId": "job_..."
+  }
+}
+```
+
+**Step 6：验证并提交**
 
 Run:
 
 ```powershell
-gofmt -w internal/jobs internal/ingest internal/sources internal/httpapi
+cd server
+gofmt -w internal/ingest internal/sources internal/httpapi
+go test ./internal/ingest ./internal/httpapi
 go test ./...
-git add internal/jobs internal/ingest internal/sources internal/httpapi
-git commit -m "feat: add ingest jobs with fallback wiki generation"
+cd ..
+git add server/internal/ingest server/internal/sources server/internal/httpapi
+git commit -m "feat: add fallback ingest and duplicate-ingest guard"
 ```
 
-Expected: PASS.
-
-## Task 7: Search and Graph APIs
+## Task 8：搜索与图谱接口
 
 **Files:**
 
@@ -691,74 +636,49 @@ Expected: PASS.
 - Create: `server/internal/graph/graph_test.go`
 - Modify: `server/internal/httpapi/server.go`
 
-**Step 1: Write failing search tests**
+**Step 1：写失败测试**
 
-Test:
+搜索覆盖：
 
-- Query matches page title.
-- Query matches page body.
-- Results include slug, title, and snippet.
-- Empty query returns validation error.
-- Limit defaults to 20 and caps at 50.
+- 命中标题
+- 命中正文
+- 返回 snippet 和 score
+- 支持 `limit/cursor`
+- 空查询返回 `KM_VALIDATION_FAILED`
 
-**Step 2: Write failing graph tests**
+图谱覆盖：
 
-Given pages:
+- 提取现有页面之间的 wikilink
+- 不存在的目标第一版可忽略
 
-```markdown
-# A
-
-Links to [[b]] and [[Missing Page]].
-```
-
-and:
-
-```markdown
-# B
-```
-
-Expected:
-
-- Nodes include existing pages.
-- Edges include `a -> b`.
-- Missing targets may be omitted in MVP.
-
-**Step 3: Write failing HTTP tests**
-
-Test:
-
-- `GET /api/v1/search?q=term`
-- `GET /api/v1/graph`
-
-**Step 4: Run tests to verify failure**
+**Step 2：运行失败测试**
 
 Run:
 
 ```powershell
+cd server
 go test ./internal/search ./internal/graph ./internal/httpapi -run "Search|Graph"
 ```
 
-Expected: FAIL because packages and routes do not exist.
+Expected：FAIL。
 
-**Step 5: Implement search service**
+**Step 3：实现搜索**
 
-MVP algorithm:
+第一版算法：
 
-- Lowercase query and content.
-- Score title match higher than body match.
-- Snippet is 160 characters around first body match.
-- Sort by score descending, then title ascending.
+- 标题命中权重大于正文命中
+- snippet 截取首个命中附近 160 字符
+- 简单排序：`score desc, title asc`
 
-**Step 6: Implement graph service**
+**Step 4：实现图谱**
 
-MVP algorithm:
+正则：
 
-- Build node list from wiki page metadata.
-- Extract wikilinks with regex `\[\[([^\]|]+)(?:\|[^\]]+)?\]\]`.
-- Normalize targets to slugs.
-- Add edges only to existing pages.
+```go
+var wikilinkRe = regexp.MustCompile(`\[\[([^\]|]+)(?:\|[^\]]+)?\]\]`)
+```
 
-**Step 7: Implement HTTP handlers**
+**Step 5：实现 HTTP handler**
 
 Routes:
 
@@ -767,20 +687,21 @@ GET /api/v1/search
 GET /api/v1/graph
 ```
 
-**Step 8: Verify and commit**
+**Step 6：验证并提交**
 
 Run:
 
 ```powershell
+cd server
 gofmt -w internal/search internal/graph internal/httpapi
+go test ./internal/search ./internal/graph ./internal/httpapi
 go test ./...
-git add internal/search internal/graph internal/httpapi
-git commit -m "feat: add wiki search and graph APIs"
+cd ..
+git add server/internal/search server/internal/graph server/internal/httpapi
+git commit -m "feat: add search and graph APIs"
 ```
 
-Expected: PASS.
-
-## Task 8: Chat Fallback API
+## Task 9：无 LLM 时的 Wiki-first Chat 降级路径
 
 **Files:**
 
@@ -788,65 +709,56 @@ Expected: PASS.
 - Create: `server/internal/chat/chat_test.go`
 - Modify: `server/internal/httpapi/server.go`
 
-**Step 1: Write failing chat service tests**
+**Step 1：写失败测试**
 
-Test:
+覆盖：
 
-- Chat uses search to select relevant pages.
-- Without LLM config, answer includes deterministic fallback text.
-- Response includes page references.
-- Empty message is rejected.
+- 空消息返回校验错误
+- 未配置 LLM 时，从搜索结果生成确定性 fallback 答案
+- `references` 正确
+- `conversationId` 只作为客户端分组值传入，不要求服务端持久化
 
-Expected fallback format:
-
-```text
-No LLM is configured. Here are the most relevant wiki excerpts:
-
-1. Example
-...
-```
-
-**Step 2: Write failing HTTP tests**
-
-Test:
-
-- `POST /api/v1/chat` with message returns answer and references.
-- Empty message returns `KM_VALIDATION_FAILED`.
-
-**Step 3: Run tests to verify failure**
+**Step 2：运行失败测试**
 
 Run:
 
 ```powershell
-go test ./internal/chat ./internal/httpapi -run Chat
+cd server
+go test ./internal/chat ./internal/httpapi -run "Chat|Fallback"
 ```
 
-Expected: FAIL because chat package and route do not exist.
+Expected：FAIL。
 
-**Step 4: Implement chat fallback service**
+**Step 3：实现 fallback chat**
 
-Input:
+输入：
 
 ```go
-type Request struct {
+type ChatRequest struct {
 	Message        string `json:"message"`
 	ConversationID string `json:"conversationId,omitempty"`
 	MaxPages       int    `json:"maxPages,omitempty"`
 }
 ```
 
-Output:
+输出：
 
 ```go
-type Response struct {
+type ChatResponse struct {
 	Answer     string      `json:"answer"`
 	References []Reference `json:"references"`
 }
 ```
 
-Use search with `maxPages`, default 6, cap 10.
+**Step 4：上下文选择**
 
-**Step 5: Implement HTTP handler**
+无 LLM 时也要先：
+
+- 搜索普通页面
+- 读取 `index.md` 与 `overview.md`
+- 再生成 fallback 答案
+
+**Step 5：实现 HTTP 路由**
 
 Route:
 
@@ -854,63 +766,50 @@ Route:
 POST /api/v1/chat
 ```
 
-**Step 6: Verify and commit**
+**Step 6：验证并提交**
 
 Run:
 
 ```powershell
+cd server
 gofmt -w internal/chat internal/httpapi
+go test ./internal/chat ./internal/httpapi
 go test ./...
-git add internal/chat internal/httpapi
-git commit -m "feat: add wiki-grounded chat fallback"
+cd ..
+git add server/internal/chat server/internal/httpapi
+git commit -m "feat: add fallback wiki chat API"
 ```
 
-Expected: PASS.
-
-## Task 9: LLM Client Interface and Testable OpenAI-Compatible Client
+## Task 10：OpenAI-compatible LLM 客户端
 
 **Files:**
 
 - Create: `server/internal/llm/llm.go`
 - Create: `server/internal/llm/llm_test.go`
 - Modify: `server/internal/config/config.go`
-- Modify: `server/internal/httpapi/server.go`
 
-**Step 1: Write failing interface tests with httptest**
+**Step 1：写失败测试**
 
-Create an `httptest.Server` that mimics:
+使用 `httptest.Server` 模拟：
 
-```json
-{
-  "choices": [
-    {
-      "message": {
-        "content": "hello"
-      }
-    }
-  ]
-}
-```
+- `POST {baseUrl}/chat/completions`
+- 带 `Authorization: Bearer ...`
+- 发送 `model`、`messages`
+- 成功返回内容
+- 非 2xx 返回错误
 
-Test:
-
-- Client posts to `{baseUrl}/chat/completions`.
-- Authorization header is `Bearer <apiKey>`.
-- Model and messages are sent.
-- Response content is returned.
-- Non-2xx response becomes an error.
-
-**Step 2: Run tests to verify failure**
+**Step 2：运行失败测试**
 
 Run:
 
 ```powershell
+cd server
 go test ./internal/llm
 ```
 
-Expected: FAIL because LLM package is not implemented.
+Expected：FAIL。
 
-**Step 3: Implement LLM interface**
+**Step 3：实现接口**
 
 ```go
 type Message struct {
@@ -923,288 +822,380 @@ type Client interface {
 }
 ```
 
-Implement OpenAI-compatible client:
+**Step 4：实现 OpenAI-compatible client**
 
-- Base URL trimming handles trailing slash.
-- Endpoint path is `/chat/completions`.
-- Timeout defaults to 60 seconds.
-- Temperature can be fixed at `0.1` for ingest and chat MVP.
+要求：
 
-**Step 4: Upgrade config test endpoint**
+- 自动 trim base URL 末尾 `/`
+- 固定 endpoint：`/chat/completions`
+- 默认超时 60 秒
+- 不记录原始 API Key 到日志
 
-Change `POST /api/v1/config/llm/test` to make a tiny request through the client when config is complete.
+**Step 5：把 config `/test` 改成真实请求**
 
-Request message:
+复用该 client 发送最小请求，替换 Task 3 中的本地 stub 行为。
 
-```text
-Reply with exactly: ok
-```
-
-For tests, inject a fake or use httptest base URL.
-
-**Step 5: Verify and commit**
+**Step 6：验证并提交**
 
 Run:
 
 ```powershell
-gofmt -w internal/llm internal/config internal/httpapi
+cd server
+gofmt -w internal/llm internal/config
+go test ./internal/llm ./internal/config
 go test ./...
-git add internal/llm internal/config internal/httpapi
+cd ..
+git add server/internal/llm server/internal/config
 git commit -m "feat: add OpenAI-compatible LLM client"
 ```
 
-Expected: PASS.
-
-## Task 10: LLM-Powered Ingest Patch Flow
+## Task 11：LLM ingest patch、相关页面选择与 staged apply
 
 **Files:**
 
 - Modify: `server/internal/ingest/ingest.go`
 - Modify: `server/internal/ingest/ingest_test.go`
-- Modify: `server/internal/llm/llm.go`
+- Modify: `server/internal/wiki/wiki.go`
+- Modify: `server/internal/storage/storage.go`
 
-**Step 1: Write failing typed patch parser tests**
+**Step 1：写失败测试**
 
-Test:
+覆盖：
 
-- Valid JSON patch creates pages, index, overview, and log entry.
-- Invalid JSON falls back to a failed job with useful error.
-- Unsafe slug is rejected.
-- Empty page content is rejected.
+- 已配置 LLM 时，调用 LLM 获取结构化 patch
+- patch 允许更新现有页面
+- patch 使用 `op=upsert`
+- patch 中 `bodyMarkdown` 不带 frontmatter
+- 服务端生成最终 frontmatter
+- 读取 `source + index + overview + 最多 5 个相关页面`
+- patch 校验失败则 job 失败
 
-Patch contract:
+**Step 2：补 related pages 选择测试**
+
+给出几页现有页面，验证 ingest 前能选出最相关的最多 5 页。
+
+**Step 3：运行失败测试**
+
+Run:
+
+```powershell
+cd server
+go test ./internal/ingest -run "Patch|Related|LLM"
+```
+
+Expected：FAIL。
+
+**Step 4：实现 patch 契约**
 
 ```go
-type WikiPatch struct {
-	Pages            []PatchPage `json:"pages"`
-	IndexMarkdown    string      `json:"indexMarkdown"`
-	OverviewMarkdown string      `json:"overviewMarkdown"`
-	LogEntryMarkdown string      `json:"logEntryMarkdown"`
-}
-
 type PatchPage struct {
-	Slug    string   `json:"slug"`
-	Title   string   `json:"title"`
-	Type    string   `json:"type"`
-	Content string   `json:"content"`
-	Sources []string `json:"sources"`
-	Related []string `json:"related"`
+	Op           string   `json:"op"`
+	Slug         string   `json:"slug"`
+	Title        string   `json:"title"`
+	Type         string   `json:"type"`
+	BodyMarkdown string   `json:"bodyMarkdown"`
+	Sources      []string `json:"sources"`
+	Related      []string `json:"related"`
 }
 ```
 
-**Step 2: Write failing fake LLM ingest test**
+**Step 5：实现 staged apply**
 
-Inject a fake LLM client returning a valid JSON patch. Confirm:
+流程：
 
-- Generated patch page is written.
-- `index.md` is replaced.
-- `overview.md` is replaced.
-- `log.md` is appended.
-- Job output includes page slugs.
+1. 校验 patch
+2. 生成最终 frontmatter
+3. 在临时目录写出普通页面与特殊文档
+4. 在 `WithWikiMutationLock` 内一次提交
 
-**Step 3: Run tests to verify failure**
-
-Run:
-
-```powershell
-go test ./internal/ingest -run "Patch|LLM"
-```
-
-Expected: FAIL because patch flow does not exist.
-
-**Step 4: Implement prompt builder**
-
-Prompt requirements:
-
-- Include source filename, source ID, source content.
-- Include current index and overview.
-- Require JSON only.
-- Require pages to use safe slugs.
-- Require frontmatter in page content.
-- Require source ID in every page source list.
-
-Keep prompt builder as a pure function with tests for key instructions.
-
-**Step 5: Implement LLM patch flow**
-
-Behavior:
-
-- If config has no API key, use fallback ingest.
-- If LLM call fails, mark job failed. Do not silently fallback because the user configured LLM and needs visibility.
-- If patch validation fails, mark job failed with `KM_JOB_FAILED`-style error text.
-- If patch has no pages, mark failed.
-
-**Step 6: Verify and commit**
+**Step 6：验证并提交**
 
 Run:
 
 ```powershell
-gofmt -w internal/ingest internal/llm
+cd server
+gofmt -w internal/ingest internal/wiki internal/storage
+go test ./internal/ingest
 go test ./...
-git add internal/ingest internal/llm
-git commit -m "feat: add LLM wiki patch ingest"
+cd ..
+git add server/internal/ingest server/internal/wiki server/internal/storage
+git commit -m "feat: add LLM ingest patch with staged apply"
 ```
 
-Expected: PASS.
-
-## Task 11: Static Asset Serving and Docker Smoke
+## Task 12：已配置 LLM 时的 Wiki-backed Chat
 
 **Files:**
 
+- Modify: `server/internal/chat/chat.go`
+- Modify: `server/internal/chat/chat_test.go`
+- Modify: `server/internal/httpapi/server.go`
+
+**Step 1：写失败测试**
+
+覆盖：
+
+- 已配置 LLM 时，chat 会读取 `index.md`、`overview.md` 和命中的普通页面
+- 会调用 LLM client
+- 返回 `answer + references`
+- 未配置 LLM 时仍走 fallback
+- `maxPages` 默认 6，最大 10
+
+**Step 2：运行失败测试**
+
+Run:
+
+```powershell
+cd server
+go test ./internal/chat ./internal/httpapi -run "Chat|LLM"
+```
+
+Expected：FAIL。
+
+**Step 3：实现上下文构造**
+
+上下文最少包括：
+
+- 用户问题
+- `index.md`
+- `overview.md`
+- Top N 普通页面标题与内容
+
+**Step 4：实现 LLM chat**
+
+提示词要求：
+
+- 明确只能依据给定 Wiki 内容作答
+- 如果上下文不足，直接说明
+- 必须输出可关联到 `references` 的回答
+
+**Step 5：保持响应契约稳定**
+
+无论 fallback 还是 LLM，都返回：
+
+```json
+{
+  "data": {
+    "answer": "...",
+    "references": []
+  }
+}
+```
+
+**Step 6：验证并提交**
+
+Run:
+
+```powershell
+cd server
+gofmt -w internal/chat internal/httpapi
+go test ./internal/chat ./internal/httpapi
+go test ./...
+cd ..
+git add server/internal/chat server/internal/httpapi
+git commit -m "feat: add LLM-backed wiki chat"
+```
+
+## Task 13：强 API 文档、结构化日志与优雅退出
+
+**Files:**
+
+- Create: `docs/api/openapi.yaml`
+- Create: `docs/runtime/deployment-contract.md`
 - Modify: `server/cmd/main.go`
 - Modify: `server/internal/httpapi/server.go`
-- Modify: `Dockerfile`
 - Modify: `README.md`
 
-**Step 1: Write failing static serving test**
+**Step 1：写失败测试**
 
-Create an `httptest` case:
+至少覆盖：
 
-- Given a temporary public directory with `index.html`.
-- `GET /` returns it.
-- Unknown non-API route such as `/wiki/example` returns `index.html`.
-- Unknown `/api/v1/nope` returns JSON 404.
+- 请求日志 middleware 会记录 method/path/status/latency
+- 日志中不出现原始 API Key
+- 优雅退出时 HTTP server 能在超时内关闭
 
-**Step 2: Run test to verify failure**
+**Step 2：实现 OpenAPI 文档**
 
-Run:
+要求：
 
-```powershell
-go test ./internal/httpapi -run Static
-```
+- 写出所有 query params
+- 写出成功 envelope 与错误 envelope
+- 写出列表 `meta.nextCursor`
+- 写出主要响应 schema
+- 至少覆盖以下路径：
+  - `/api/v1/app`
+  - `/api/v1/config/llm`
+  - `/api/v1/sources`
+  - `/api/v1/jobs`
+  - `/api/v1/pages`
+  - `/api/v1/wiki/special/{name}`
+  - `/api/v1/search`
+  - `/api/v1/graph`
+  - `/api/v1/chat`
 
-Expected: FAIL because static serving is not implemented.
+**Step 3：实现部署契约文档**
 
-**Step 3: Implement static serving**
+`docs/runtime/deployment-contract.md` 至少写清：
 
-Add `PublicDir` to `httpapi.Config`.
+- `/data` 必须是持久卷
+- 非 root 运行
+- `securityContext` 需要保证 `/data` 可写
+- readiness 依赖 storage bootstrap
+- 重启后 jobs 恢复语义
 
-Rules:
+**Step 4：实现日志与优雅退出**
 
-- API routes keep JSON behavior.
-- `/health` stays plain health response.
-- If `PUBLIC_DIR` or `/srv/public` exists, serve static files.
-- For SPA routes, serve `index.html`.
-- If no public directory exists, `/` can return a small text or JSON message saying backend is running.
+要求：
 
-**Step 4: Update Dockerfile only if needed**
+- stdout 结构化日志
+- 禁止打印原始 API Key
+- 处理 `SIGTERM`
+- shutdown timeout 明确
 
-Ensure runtime sets:
+**Step 5：更新 README**
 
-```text
-DATA_DIR=/data
-PUBLIC_DIR=/srv/public
-PORT=3000
-```
+加入：
 
-The existing Dockerfile already copies web build to `/srv/public`; keep it if still correct.
+- 本地运行命令
+- 关键环境变量
+- API 文档位置
+- 部署契约位置
 
-**Step 5: Update README run instructions**
-
-Add backend commands:
-
-```powershell
-cd apps/km-wiki/server
-$env:DATA_DIR="$PWD\.data"
-go run ./cmd/main.go
-```
-
-Add smoke endpoints:
-
-```text
-GET http://localhost:3000/health
-GET http://localhost:3000/api/v1/app
-```
-
-**Step 6: Verify and commit**
+**Step 6：验证并提交**
 
 Run:
 
 ```powershell
+cd server
 gofmt -w cmd/main.go internal/httpapi
+go test ./internal/httpapi
 go test ./...
-git add cmd/main.go internal/httpapi ..\Dockerfile ..\README.md
-git commit -m "feat: serve API and static web assets"
+cd ..
+git add docs/api/openapi.yaml docs/runtime/deployment-contract.md README.md server/cmd/main.go server/internal/httpapi
+git commit -m "docs: add API and deployment contracts"
 ```
 
-Expected: PASS.
-
-## Task 12: End-to-End Backend Smoke Test
+## Task 14：静态资源托管、镜像可复现构建与容器冒烟
 
 **Files:**
 
+- Modify: `server/internal/httpapi/server.go`
+- Modify: `server/internal/httpapi/server_test.go`
+- Modify: `Dockerfile`
+- Modify: `web/package.json`
+- Create or Modify: `web/package-lock.json`
+- Modify: `README.md`
 - Create: `server/internal/httpapi/e2e_test.go`
-- Modify: any package only if the test exposes a real bug.
 
-**Step 1: Write failing e2e test**
+**Step 1：写失败测试**
 
-Test the API flow using `httptest`:
+覆盖：
 
-1. `GET /health`.
-2. Upload a Markdown source.
-3. Trigger ingest.
-4. Fetch job.
-5. List pages.
-6. Fetch generated page.
-7. Search for a source term.
-8. Call chat fallback.
-9. Fetch graph.
+- `GET /` 可返回静态首页
+- 非 API 路由 fallback 到 `index.html`
+- 不存在的 API 返回 JSON 404
 
-**Step 2: Run test to verify failure or pass**
+**Step 2：解决可复现前端构建**
+
+必须二选一，但结果必须可复现：
+
+- 保留 `npm ci`，补齐 `web/package-lock.json`
+- 或显式修改 Dockerfile 与构建流程，但最终要能稳定重建
+
+第一版推荐补 lockfile。
+
+**Step 3：实现静态资源托管**
+
+规则：
+
+- `/api/*` 始终由后端处理
+- `/health` 单独保留
+- 有 `PUBLIC_DIR` 时托管 SPA
+- 没有 `PUBLIC_DIR` 时 `/` 可以返回后端运行提示
+
+**Step 4：运行容器构建冒烟**
 
 Run:
 
 ```powershell
-go test ./internal/httpapi -run TestE2E
+docker build -t km-wiki:local .
+docker run --rm -d --name km-wiki-smoke -p 3000:3000 -v "${PWD}\\tmp-data:/data" -e DATA_DIR=/data -e PUBLIC_DIR=/srv/public -e PORT=3000 km-wiki:local
 ```
 
-Expected: It may pass if previous tasks are complete. If it fails, use @systematic-debugging and fix the real issue.
-
-**Step 3: Run full verification**
-
-Run:
-
-```powershell
-go test ./...
-go run ./cmd/main.go
-```
-
-For `go run`, start with:
-
-```powershell
-$env:DATA_DIR="$PWD\.data-smoke"
-$env:PORT="3000"
-go run ./cmd/main.go
-```
-
-Then manually check:
+然后验证：
 
 ```powershell
 Invoke-RestMethod http://localhost:3000/health
 Invoke-RestMethod http://localhost:3000/api/v1/app
 ```
 
-Stop the server after verification.
+**Step 5：验证持久化重启**
 
-**Step 4: Commit**
+在容器内完成一次：
+
+- 上传 source
+- ingest
+- 查看 page
+
+然后：
+
+```powershell
+docker restart km-wiki-smoke
+```
+
+重启后再次确认：
+
+- source 还在
+- page 还在
+- jobs 可见
+
+最后清理：
+
+```powershell
+docker rm -f km-wiki-smoke
+```
+
+**Step 6：验证并提交**
 
 Run:
 
 ```powershell
-git add internal/httpapi
-git commit -m "test: add backend e2e smoke coverage"
+cd server
+go test ./internal/httpapi
+go test ./...
+cd ..
+git add Dockerfile README.md web/package.json web/package-lock.json server/internal/httpapi
+git commit -m "feat: add static serving and container smoke coverage"
 ```
 
-Expected: commit succeeds.
+## 完成前总验证
 
-## Completion Checklist
+在声称计划可执行或实现完成前，必须运行：
 
-Before calling the implementation complete:
+```powershell
+cd server
+go test ./...
+cd ..
+```
 
-- Run `go test ./...` from `server`.
-- Run the manual `/health` and `/api/v1/app` smoke check.
-- Confirm no raw API key appears in any GET response.
-- Confirm uploaded sources and generated pages are under `DATA_DIR`, not the repo.
-- Confirm `git status --short` only shows intended files before final commit.
-- Use @verification-before-completion.
+以及容器冒烟：
+
+```powershell
+docker build -t km-wiki:local .
+docker run --rm -d --name km-wiki-final -p 3000:3000 -v "${PWD}\\tmp-data-final:/data" -e DATA_DIR=/data -e PUBLIC_DIR=/srv/public -e PORT=3000 km-wiki:local
+Invoke-RestMethod http://localhost:3000/health
+Invoke-RestMethod http://localhost:3000/api/v1/app
+docker rm -f km-wiki-final
+```
+
+最后人工核对：
+
+- `GET` 配置接口不返回原始 API Key
+- `jobs` 返回强类型 `result/warnings/error`
+- `pages` 与 `wiki/special` 有 revision 保护
+- 对同一 source 的重复 ingest 返回 `409`
+- 无 LLM 时 ingest/chat 可用
+- 有 LLM 时 ingest/chat 都会调用 LLM
+- `index/overview/log` 可见
+- `/data` 重启后可恢复
+- `git status --short` 只包含本次改动
 
